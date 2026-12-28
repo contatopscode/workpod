@@ -1,0 +1,17 @@
+version: 1
+project: t3-poc
+services:
+  api:
+    provider: process
+    command: node server.mjs
+    cwd: .
+    ports:
+      http:
+        range: [4310, 4399]
+    healthcheck:
+      type: port
+      port: http
+      interval_ms: 200
+      timeout_ms: 10000
+    env:
+      GREETING: ola do workpod

@@ -14,6 +14,7 @@ import { getOrCreatePod, openState, listPods } from "./state/database.js";
 import { runDoctor } from "./doctor.js";
 import { redactEnvironment } from "./security/redact.js";
 import { destroy, down, gcDryRun, logs, up } from "./lifecycle/runtime.js";
+import { startMcpServer } from "./mcp/server.js";
 
 const program = new Command();
 program
@@ -372,6 +373,15 @@ program
       output(await gcDryRun(), Boolean(json));
     },
   );
+
+program
+  .command("mcp")
+  .description(
+    "Inicia servidor MCP (stdio) com ferramentas do pod do worktree atual",
+  )
+  .action(async () => {
+    await startMcpServer();
+  });
 
 program.showHelpAfterError();
 program.parseAsync(process.argv).catch((error: unknown) => {
