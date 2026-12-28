@@ -1,7 +1,7 @@
-import { chmod, mkdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import Database from 'better-sqlite3';
+import { chmod, mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import Database from "better-sqlite3";
 
 export type PodRecord = {
   id: string;
@@ -16,30 +16,49 @@ export type PodRecord = {
   updated_at: string;
 };
 
-export type PodState = 'creating' | 'starting' | 'healthy' | 'degraded' | 'stopping' | 'stopped' | 'failed';
+export type PodState =
+  | "creating"
+  | "starting"
+  | "healthy"
+  | "degraded"
+  | "stopping"
+  | "stopped"
+  | "failed";
 const transitions: Record<PodState, PodState[]> = {
-  creating: ['starting', 'failed'], starting: ['healthy', 'degraded', 'stopping', 'failed'],
-  healthy: ['degraded', 'stopping', 'failed'], degraded: ['starting', 'healthy', 'stopping', 'failed'],
-  stopping: ['stopped', 'failed'], stopped: ['creating', 'starting'], failed: ['creating', 'starting', 'stopping'],
+  creating: ["starting", "failed"],
+  starting: ["healthy", "degraded", "stopping", "failed"],
+  healthy: ["degraded", "stopping", "failed"],
+  degraded: ["starting", "healthy", "stopping", "failed"],
+  stopping: ["stopped", "failed"],
+  stopped: ["creating", "starting"],
+  failed: ["creating", "starting", "stopping"],
 };
 
 export function defaultStatePath(): string {
-  const base = process.env.XDG_STATE_HOME || join(process.env.HOME || '.', '.local', 'state');
-  return join(base, 'workpod', 'state.sqlite3');
+  const base =
+    process.env.XDG_STATE_HOME ||
+    join(process.env.HOME || ".", ".local", "state");
+  return join(base, "workpod", "state.sqlite3");
 }
 
-export async function openState(path = defaultStatePath()): Promise<Database.Database> {
+export async function openState(
+  path = defaultStatePath(),
+): Promise<Database.Database> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const db = new Database(path);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  const currentVersion = Number(db.pragma('user_version', { simple: true }));
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  db.pragma("busy_timeout = 5000");
+  const currentVersion = Number(db.pragma("user_version", { simple: true }));
   if (currentVersion > 1) {
     db.close();
-    throw new Error(`Banco Workpod na versão ${currentVersion}; esta versão do CLI suporta até a versão 1.`);
+    throw new Error(
+      `Banco Workpod na versão ${currentVersion}; esta versão do CLI suporta até a versão 1.`,
+    );
   }
-  if (currentVersion === 0) db.transaction(() => db.exec(`
+  if (currentVersion === 0)
+    db.transaction(() =>
+      db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
       applied_at TEXT NOT NULL
@@ -84,36 +103,77 @@ export async function openState(path = defaultStatePath()): Promise<Database.Dat
     INSERT OR IGNORE INTO schema_migrations(version, applied_at)
       VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
     PRAGMA user_version = 1;
-  `)).immediate();
+  `),
+    ).immediate();
   await chmod(path, 0o600);
   return db;
 }
 
-export function transitionPod(db: Database.Database, podId: string, next: PodState, reason: string): void {
+export function transitionPod(
+  db: Database.Database,
+  podId: string,
+  next: PodState,
+  reason: string,
+): void {
   const update = db.transaction(() => {
-    const current = db.prepare('SELECT state FROM pods WHERE id=?').get(podId) as { state: PodState } | undefined;
+    const current = db
+      .prepare("SELECT state FROM pods WHERE id=?")
+      .get(podId) as { state: PodState } | undefined;
     if (!current) throw new Error(`Pod não encontrado: ${podId}`);
-    if (!transitions[current.state].includes(next)) throw new Error(`Transição inválida: ${current.state} -> ${next}`);
+    if (!transitions[current.state].includes(next))
+      throw new Error(`Transição inválida: ${current.state} -> ${next}`);
     const now = new Date().toISOString();
-    db.prepare('UPDATE pods SET state=?, updated_at=? WHERE id=?').run(next, now, podId);
-    db.prepare('INSERT INTO lifecycle_events(pod_id, from_state, to_state, reason, created_at) VALUES (?,?,?,?,?)').run(podId, current.state, next, reason, now);
+    db.prepare("UPDATE pods SET state=?, updated_at=? WHERE id=?").run(
+      next,
+      now,
+      podId,
+    );
+    db.prepare(
+      "INSERT INTO lifecycle_events(pod_id, from_state, to_state, reason, created_at) VALUES (?,?,?,?,?)",
+    ).run(podId, current.state, next, reason, now);
   });
   update.immediate();
 }
 
-export function getOrCreatePod(db: Database.Database, input: Omit<PodRecord, 'id' | 'created_at' | 'updated_at' | 'state'>): PodRecord {
+export function getOrCreatePod(
+  db: Database.Database,
+  input: Omit<PodRecord, "id" | "created_at" | "updated_at" | "state">,
+): PodRecord {
   const now = new Date().toISOString();
-  const existing = db.prepare('SELECT * FROM pods WHERE git_dir = ?').get(input.git_dir) as PodRecord | undefined;
+  const existing = db
+    .prepare("SELECT * FROM pods WHERE git_dir = ?")
+    .get(input.git_dir) as PodRecord | undefined;
   if (existing) {
-    db.prepare('UPDATE pods SET config_path=?, worktree_path=?, git_common_dir=?, branch=?, head=?, updated_at=? WHERE id=?')
-      .run(input.config_path, input.worktree_path, input.git_common_dir, input.branch, input.head, now, existing.id);
-    return db.prepare('SELECT * FROM pods WHERE id=?').get(existing.id) as PodRecord;
+    db.prepare(
+      "UPDATE pods SET config_path=?, worktree_path=?, git_common_dir=?, branch=?, head=?, updated_at=? WHERE id=?",
+    ).run(
+      input.config_path,
+      input.worktree_path,
+      input.git_common_dir,
+      input.branch,
+      input.head,
+      now,
+      existing.id,
+    );
+    return db
+      .prepare("SELECT * FROM pods WHERE id=?")
+      .get(existing.id) as PodRecord;
   }
-  const record: PodRecord = { ...input, state: 'creating', id: randomUUID(), created_at: now, updated_at: now };
-  db.prepare('INSERT INTO pods(id, config_path, worktree_path, git_dir, git_common_dir, branch, head, created_at, updated_at) VALUES (@id, @config_path, @worktree_path, @git_dir, @git_common_dir, @branch, @head, @created_at, @updated_at)').run(record);
+  const record: PodRecord = {
+    ...input,
+    state: "creating",
+    id: randomUUID(),
+    created_at: now,
+    updated_at: now,
+  };
+  db.prepare(
+    "INSERT INTO pods(id, config_path, worktree_path, git_dir, git_common_dir, branch, head, created_at, updated_at) VALUES (@id, @config_path, @worktree_path, @git_dir, @git_common_dir, @branch, @head, @created_at, @updated_at)",
+  ).run(record);
   return record;
 }
 
 export function listPods(db: Database.Database): PodRecord[] {
-  return db.prepare('SELECT * FROM pods ORDER BY updated_at DESC').all() as PodRecord[];
+  return db
+    .prepare("SELECT * FROM pods ORDER BY updated_at DESC")
+    .all() as PodRecord[];
 }

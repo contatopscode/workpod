@@ -2,17 +2,38 @@
 
 ## Comandos disponíveis
 
-| Comando | Comportamento |
-| --- | --- |
-| `workpod doctor [--json]` | Verifica Node, Git, contexto Git, cliente PostgreSQL, disco, escrita e bind TCP local sem manter recursos. |
-| `workpod config validate [path] [--json]` | Valida `workpod.yml` versão 1. O JSON expõe nomes de serviços, sem valores de ambiente. |
-| `workpod worktree info [--json]` | Mostra raiz, git-dir, common-dir, branch, HEAD e detached HEAD. |
-| `workpod worktree identify [path] [--json]` | Valida a configuração e cria/atualiza o registro persistente associado ao git-dir. |
-| `workpod trust status [path]` | Compara o conteúdo da configuração com o fingerprint aprovado. |
-| `workpod trust approve [path] [--yes]` | Registra o fingerprint após confirmação interativa; `--yes` é explícito para automação. |
-| `workpod trust revoke [path]` | Revoga o trust de um caminho de configuração. |
-| `workpod trust list [--json]` | Lista os fingerprints locais aprovados. |
-| `workpod status [--json]` | Lista registros SQLite. |
+| Comando                                     | Comportamento                                                                                              |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `workpod doctor [--json]`                   | Verifica Node, Git, contexto Git, cliente PostgreSQL, disco, escrita e bind TCP local sem manter recursos. |
+| `workpod config validate [path] [--json]`   | Valida `workpod.yml` versão 1. O JSON expõe nomes de serviços, sem valores de ambiente.                    |
+| `workpod worktree info [--json]`            | Mostra raiz, git-dir, common-dir, branch, HEAD e detached HEAD.                                            |
+| `workpod worktree identify [path] [--json]` | Valida a configuração e cria/atualiza o registro persistente associado ao git-dir.                         |
+| `workpod trust status [path]`               | Compara o conteúdo da configuração com o fingerprint aprovado.                                             |
+| `workpod trust approve [path] [--yes]`      | Registra o fingerprint após confirmação interativa; `--yes` é explícito para automação.                    |
+| `workpod trust revoke [path]`               | Revoga o trust de um caminho de configuração.                                                              |
+| `workpod trust list [--json]`               | Lista os fingerprints locais aprovados.                                                                    |
+| `workpod status [--json]`                   | Lista registros SQLite.                                                                                    |
+
+Todos os comandos oferecem ajuda contextual. Exemplos:
+
+```sh
+workpod doctor --json
+workpod config validate ./workpod.yml
+workpod worktree identify ./workpod.yml --json
+workpod trust approve ./workpod.yml
+workpod status --json
+```
+
+## Códigos de saída
+
+| Código | Significado                                                                           |
+| ------ | ------------------------------------------------------------------------------------- |
+| `0`    | Comando concluído; `doctor` sem falha bloqueadora.                                    |
+| `1`    | Falha operacional, configuração inválida, contexto ausente ou bloqueio diagnosticado. |
+| `2`    | Uso inválido ou comando/opção desconhecido, retornado pelo parser Commander.          |
+
+Erros e prompts usam stderr; resultados e JSON usam stdout. Diagnósticos JSON
+mantêm `checks`, `status`, `detail` e `next_step` presentes no modo humano.
 
 Saída de máquina vai para stdout; mensagens de erro vão para stderr. Os modos
 JSON não misturam texto de apresentação. `doctor` considera Node, Git, falha de
@@ -34,6 +55,26 @@ services:
     healthcheck:
       type: http
       url: http://127.0.0.1:3000/health
+```
+
+Exemplo multi-serviço válido:
+
+```yaml
+version: 1
+project: api-web
+services:
+  api:
+    provider: process
+    command: npm run dev
+    cwd: .
+    ports: { http: { port: 4100 } }
+    env: { NODE_ENV: development }
+  web:
+    provider: process
+    command: npm run dev
+    cwd: ./web
+    depends_on: [api]
+    ports: { http: { range: [4200, 4299] } }
 ```
 
 `command` é dado validado, não interpolado nem executado por esta fase. O
@@ -58,13 +99,17 @@ permissões restritas quando criados. A redaction cobre padrões comuns de URL,
 Bearer e atribuições de tokens/segredos; emissores externos podem registrar
 valores sem esses formatos e precisam de política própria.
 
-## Limites conhecidos desta fase
+## Limites e cobertura da fase
 
 - Migração de banco existente e tratamento de colisão de lock precisam de
   cobertura automatizada antes de fechar WP-1.6.
-- `doctor` encontra o cliente `psql`, mas ainda não testa autenticação ou
-  capacidade do servidor sem configuração de credenciais.
-- Não há detecção automática de `.env` versionado; a Fase 2 deve criar essa
-  proteção antes de qualquer escrita de arquivo de ambiente.
-- Os comandos de trust não fazem parte de um fluxo `up`; esse fluxo deve exibir
-  cwd e comandos antes da primeira execução.
+- `doctor` testa conexão PostgreSQL somente com `WORKPOD_POSTGRES_ADMIN_URL`,
+  executando `SELECT 1` sem alterar o banco. Sem a variável, informa como
+  habilitar o check.
+- `doctor` avisa, sem ler valores, quando `.env` existe e não está ignorado.
+  Criar/gerenciar arquivos env pertence ao lifecycle da Fase 2.
+- `trust approve` lista arquivo, comandos e cwd antes do consentimento. Ainda
+  não há `up`; a Fase 2 deve validar o fingerprint antes de iniciar processos.
+- Testes cobrem config, branch Unicode, linked worktree, path com espaços,
+  detached HEAD, redaction, `.env`, trust, persistência, transições e schema
+  futuro.

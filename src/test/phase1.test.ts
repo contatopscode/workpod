@@ -1,0 +1,200 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  writeFile,
+  stat,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { loadConfig } from "../config/load.js";
+import { detectWorktree } from "../git/worktree.js";
+import { runDoctor } from "../doctor.js";
+import { redactEnvironment, redactText } from "../security/redact.js";
+import { isTrusted, revokeTrust, trustConfig } from "../security/trust.js";
+import { getOrCreatePod, openState, transitionPod } from "../state/database.js";
+
+const exec = promisify(execFile);
+const validConfig = `version: 1\nproject: sample\nservices:\n  api:\n    provider: process\n    command: npm run dev\n    cwd: .\n    env:\n      APP_MODE: dev\n    secret_env: []\n`;
+
+async function tempDir(t: {
+  after(fn: () => Promise<void>): void;
+}): Promise<string> {
+  const path = await mkdtemp(join(tmpdir(), "workpod-test-"));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+test("config validates v1 and rejects unknown fields and dangling dependencies", async (t) => {
+  const dir = await tempDir(t);
+  const file = join(dir, "workpod.yml");
+  await writeFile(file, validConfig);
+  assert.equal((await loadConfig(file)).config.project, "sample");
+  await writeFile(
+    file,
+    validConfig.replace(
+      "    secret_env: []",
+      "    secret_env: []\n  web:\n    provider: process\n    command: npm run dev\n    cwd: ./web\n    depends_on: [api]\n    ports:\n      http: { range: [4200, 4299] }",
+    ),
+  );
+  assert.deepEqual(Object.keys((await loadConfig(file)).config.services), [
+    "api",
+    "web",
+  ]);
+  await writeFile(file, `${validConfig}unknown: true\n`);
+  await assert.rejects(loadConfig(file), /unknown/);
+  await writeFile(
+    file,
+    validConfig.replace(
+      "command: npm run dev",
+      "command: npm run dev\n    depends_on: [missing]",
+    ),
+  );
+  await assert.rejects(loadConfig(file), /missing/);
+});
+
+test("detects paths with spaces, nested cwd, linked worktrees and detached HEAD", async (t) => {
+  const dir = await tempDir(t);
+  const main = join(dir, "main repo");
+  const linked = join(dir, "linked worktree");
+  await mkdir(main);
+  await exec("git", ["init", "-b", "feature/café"], { cwd: main });
+  await exec(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "initial",
+    ],
+    { cwd: main },
+  );
+  await exec("git", ["worktree", "add", "-b", "feature/linked-é", linked], {
+    cwd: main,
+  });
+  const nested = join(linked, "nested dir");
+  await mkdir(nested);
+  const found = await detectWorktree(nested);
+  assert.equal(found.root, await realpath(linked));
+  assert.equal(found.branch, "feature/linked-é");
+  assert.notEqual(found.gitDir, found.gitCommonDir);
+  await exec("git", ["checkout", "--detach"], { cwd: linked });
+  assert.equal((await detectWorktree(linked)).detached, true);
+});
+
+test("doctor warns about a .env not ignored by Git without reading its contents", async (t) => {
+  const dir = await tempDir(t);
+  await exec("git", ["init", dir]);
+  await writeFile(join(dir, ".env"), "PASSWORD=do-not-print\n");
+  const checks = await runDoctor(dir);
+  const envCheck = checks.find((check) => check.name === "env-gitignore");
+  assert.equal(envCheck?.status, "fail");
+  assert.doesNotMatch(JSON.stringify(envCheck), /do-not-print/);
+  await writeFile(join(dir, ".gitignore"), ".env\n");
+  assert.equal(
+    (await runDoctor(dir)).find((check) => check.name === "env-gitignore")
+      ?.status,
+    "ok",
+  );
+});
+
+test("trust is bound to content and supports revoke with restricted file mode", async (t) => {
+  const dir = await tempDir(t);
+  process.env.XDG_CONFIG_HOME = dir;
+  t.after(() => {
+    delete process.env.XDG_CONFIG_HOME;
+  });
+  await trustConfig("/repo/workpod.yml", "first");
+  assert.equal(await isTrusted("/repo/workpod.yml", "first"), true);
+  assert.equal(await isTrusted("/repo/workpod.yml", "changed"), false);
+  const mode = (await stat(join(dir, "workpod", "trust.json"))).mode & 0o777;
+  assert.equal(mode, 0o600);
+  assert.equal(await revokeTrust("/repo/workpod.yml"), true);
+  assert.equal(await isTrusted("/repo/workpod.yml", "first"), false);
+});
+
+test("redacts database URLs, bearer tokens, named and explicitly marked env values", () => {
+  const message = redactText(
+    "postgres://user:plain-secret@localhost/db Bearer abc.def token=xyz",
+  );
+  assert.doesNotMatch(message, /plain-secret|abc\.def|xyz/);
+  assert.deepEqual(
+    redactEnvironment({ APP_MODE: "dev", PASSWORD: "p", CUSTOM: "s" }, [
+      "CUSTOM",
+    ]),
+    { APP_MODE: "dev", PASSWORD: "[REDACTED]", CUSTOM: "[REDACTED]" },
+  );
+});
+
+test("SQLite persists stable identity and accepts/rejects lifecycle transitions atomically", async (t) => {
+  const dir = await tempDir(t);
+  const path = join(dir, "state.sqlite3");
+  const db = await openState(path);
+  const data = {
+    config_path: "/repo/workpod.yml",
+    worktree_path: "/repo",
+    git_dir: "/repo/.git",
+    git_common_dir: "/repo/.git",
+    branch: "main",
+    head: "abc",
+  };
+  const pod = getOrCreatePod(db, data);
+  assert.equal(getOrCreatePod(db, { ...data, branch: "feature/x" }).id, pod.id);
+  transitionPod(db, pod.id, "starting", "requested");
+  transitionPod(db, pod.id, "healthy", "ready");
+  assert.throws(
+    () => transitionPod(db, pod.id, "creating", "invalid"),
+    /Transição inválida/,
+  );
+  db.close();
+  const reopened = await openState(path);
+  assert.equal(
+    (
+      reopened.prepare("SELECT state FROM pods WHERE id=?").get(pod.id) as {
+        state: string;
+      }
+    ).state,
+    "healthy",
+  );
+  assert.equal(
+    (
+      reopened
+        .prepare("SELECT count(*) AS count FROM lifecycle_events")
+        .get() as { count: number }
+    ).count,
+    2,
+  );
+  reopened.close();
+});
+
+test("state database rejects a future schema version explicitly", async (t) => {
+  const dir = await tempDir(t);
+  const path = join(dir, "future.sqlite3");
+  const db = await openState(path);
+  db.pragma("user_version = 99");
+  db.close();
+  await assert.rejects(openState(path), /suporta até a versão 1/);
+});
+
+test("invalid trust JSON fails closed instead of resetting silently", async (t) => {
+  const dir = await tempDir(t);
+  process.env.XDG_CONFIG_HOME = dir;
+  t.after(() => {
+    delete process.env.XDG_CONFIG_HOME;
+  });
+  await mkdir(join(dir, "workpod"));
+  await writeFile(join(dir, "workpod", "trust.json"), "{broken");
+  await assert.rejects(
+    isTrusted("/repo/workpod.yml", "raw"),
+    /Arquivo de trust inválido/,
+  );
+});

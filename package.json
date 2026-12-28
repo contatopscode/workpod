@@ -3,13 +3,22 @@
   "version": "0.1.0",
   "description": "Local-first lifecycle manager for development environments per git worktree",
   "main": "dist/cli.js",
-  "bin": { "workpod": "dist/cli.js" },
-  "files": ["dist", "README.md"],
+  "bin": {
+    "workpod": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "docs/phase-1/README.md"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js",
-    "lint": "tsc --noEmit -p tsconfig.json"
+    "lint": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test src/test/*.test.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "repository": {
     "type": "git",
@@ -23,7 +32,9 @@
     "url": "https://github.com/contatopscode/workpod/issues"
   },
   "homepage": "https://github.com/contatopscode/workpod#readme",
-  "engines": { "node": ">=24.0.0" },
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "packageManager": "npm@11.19.0",
   "dependencies": {
     "better-sqlite3": "^13.2.0",
@@ -34,6 +45,7 @@
   "devDependencies": {
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.12",
+    "prettier": "^3.10.3",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }
