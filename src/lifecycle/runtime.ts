@@ -45,7 +45,7 @@ async function processIdentity(pid: number): Promise<string | null> {
   }
 }
 
-function topo(config: WorkpodConfig): string[] {
+export function topo(config: WorkpodConfig): string[] {
   const result: string[] = [],
     visiting = new Set<string>(),
     done = new Set<string>();
