@@ -20,7 +20,8 @@ import { redactEnvironment, redactText } from "../security/redact.js";
 import { isTrusted, revokeTrust, trustConfig } from "../security/trust.js";
 import { getOrCreatePod, openState, transitionPod } from "../state/database.js";
 import { up, down, logs } from "../lifecycle/runtime.js";
-import { provisionPostgres } from "../lifecycle/postgres.js";
+import { provisionPostgres, removePostgres } from "../lifecycle/postgres.js";
+import { allocatePort } from "../lifecycle/ports.js";
 
 const exec = promisify(execFile);
 const validConfig = `version: 1\nproject: sample\nservices:\n  api:\n    provider: process\n    command: npm run dev\n    cwd: .\n    env:\n      APP_MODE: dev\n    secret_env: []\n`;
@@ -260,7 +261,7 @@ test("Postgres provider provisions isolated role/database and saves app URL with
   const fake = join(bin, "psql");
   await writeFile(
     fake,
-    `#!/bin/sh\ncase "$*" in *pg_roles*) echo "";; *pg_database*) echo "";; esac\necho "$*" >> '${join(dir, "calls.log")}'\n`,
+    `#!/bin/sh\nsql=$(cat)\nprintf 'ARGS %s\\nSQL %s\\n' "$*" "$sql" >> '${join(dir, "calls.log")}'\n`,
   );
   await (await import("node:fs/promises")).chmod(fake, 0o755);
   const oldPath = process.env.PATH;
@@ -289,4 +290,49 @@ test("Postgres provider provisions isolated role/database and saves app URL with
   assert.match(calls, /CREATE ROLE/);
   assert.match(calls, /CREATE DATABASE/);
   assert.doesNotMatch(calls, /secret/);
+});
+
+test(
+  "Postgres provider creates a real isolated database from template when CI provides PostgreSQL",
+  { skip: !process.env.WORKPOD_TEST_POSTGRES_URL },
+  async (t) => {
+    const dir = await tempDir(t),
+      podId = "a1234567-1234-4234-9234-123456789abc";
+    const identity = await provisionPostgres({
+      podId,
+      project: "test",
+      service: "integration",
+      template: "workpod_template",
+      adminUrl: process.env.WORKPOD_TEST_POSTGRES_URL!,
+      stateDirectory: dir,
+    });
+    try {
+      assert.match(identity.database, /^wp_a1234567/);
+      assert.equal(new URL(identity.url).username, identity.role);
+      await removePostgres({
+        adminUrl: process.env.WORKPOD_TEST_POSTGRES_URL!,
+        identity,
+      });
+    } finally {
+      await rm(join(dir, `postgres-${podId}-integration.json`), {
+        force: true,
+      });
+    }
+  },
+);
+
+test("global port leases serialize concurrent pods across repositories", async (t) => {
+  const dir = await tempDir(t),
+    previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  });
+  const leases = await Promise.all(
+    Array.from({ length: 5 }, (_, index) =>
+      allocatePort(`pod-${index}`, "web", "http", [45000, 45100]),
+    ),
+  );
+  assert.equal(new Set(leases).size, 5);
 });
