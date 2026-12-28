@@ -20,6 +20,7 @@ import { redactEnvironment, redactText } from "../security/redact.js";
 import { isTrusted, revokeTrust, trustConfig } from "../security/trust.js";
 import { getOrCreatePod, openState, transitionPod } from "../state/database.js";
 import { up, down, logs } from "../lifecycle/runtime.js";
+import { provisionPostgres } from "../lifecycle/postgres.js";
 
 const exec = promisify(execFile);
 const validConfig = `version: 1\nproject: sample\nservices:\n  api:\n    provider: process\n    command: npm run dev\n    cwd: .\n    env:\n      APP_MODE: dev\n    secret_env: []\n`;
@@ -250,4 +251,42 @@ test("lifecycle up waits for TCP health, captures logs and down stops the owned 
   assert.match(output, /ready-marker/);
   const stopped = await down(configPath);
   assert.equal(stopped.state, "stopped");
+});
+
+test("Postgres provider provisions isolated role/database and saves app URL with 0600 mode", async (t) => {
+  const dir = await tempDir(t),
+    bin = join(dir, "bin");
+  await mkdir(bin);
+  const fake = join(bin, "psql");
+  await writeFile(
+    fake,
+    `#!/bin/sh\ncase "$*" in *pg_roles*) echo "";; *pg_database*) echo "";; esac\necho "$*" >> '${join(dir, "calls.log")}'\n`,
+  );
+  await (await import("node:fs/promises")).chmod(fake, 0o755);
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:${oldPath ?? ""}`;
+  t.after(() => {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+  });
+  const result = await provisionPostgres({
+    podId: "12345678-1234-4234-9234-123456789abc",
+    project: "demo",
+    service: "db",
+    template: "template_db",
+    adminUrl: "postgres://admin:secret@127.0.0.1:5432/postgres?sslmode=disable",
+    stateDirectory: join(dir, "state"),
+  });
+  assert.match(result.url, /^postgres:\/\//);
+  assert.notEqual(result.role, "admin");
+  const credentialFile = join(
+    dir,
+    "state",
+    `postgres-12345678-1234-4234-9234-123456789abc-db.json`,
+  );
+  assert.equal((await stat(credentialFile)).mode & 0o777, 0o600);
+  const calls = await readFile(join(dir, "calls.log"), "utf8");
+  assert.match(calls, /CREATE ROLE/);
+  assert.match(calls, /CREATE DATABASE/);
+  assert.doesNotMatch(calls, /secret/);
 });

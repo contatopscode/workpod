@@ -1,15 +1,18 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { connect } from "node:net";
 import { request } from "node:http";
-import { open, mkdir, readFile, stat } from "node:fs/promises";
+import { open, mkdir, readFile, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { loadConfig } from "../config/load.js";
 import type { WorkpodConfig } from "../config/schema.js";
 import { detectWorktree } from "../git/worktree.js";
 import { isTrusted } from "../security/trust.js";
 import { allocatePort } from "./ports.js";
 import { provisionPostgres } from "./postgres.js";
+import { removePostgres } from "./postgres.js";
 import {
   getOrCreatePod,
   openState,
@@ -26,6 +29,20 @@ type ServiceRun = {
   owner: string;
 };
 const children = new Map<string, ChildProcess>();
+const execFileAsync = promisify(execFile);
+
+async function processIdentity(pid: number): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "ps",
+      ["-o", "lstart=", "-p", String(pid)],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    return stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 function topo(config: WorkpodConfig): string[] {
   const result: string[] = [],
@@ -226,6 +243,13 @@ export async function up(
         stdio: ["ignore", "pipe", "pipe"],
       });
       if (!child.pid) throw new Error(`Falha ao iniciar serviço ${name}.`);
+      const started = await processIdentity(child.pid);
+      if (!started) {
+        child.kill("SIGTERM");
+        throw new Error(
+          `Não foi possível identificar o processo ${name} após iniciar.`,
+        );
+      }
       children.set(`${pod.id}:${name}`, child);
       child.stdout?.on(
         "data",
@@ -254,7 +278,13 @@ export async function up(
         "process",
         name,
         owner,
-        JSON.stringify({ pid: child.pid, command: service.command, cwd, log }),
+        JSON.stringify({
+          pid: child.pid,
+          started,
+          command: service.command,
+          cwd,
+          log,
+        }),
         new Date().toISOString(),
       );
       let ready = !service.healthcheck;
@@ -293,7 +323,8 @@ export async function up(
       services: runs,
     };
   } catch (error) {
-    for (const run of runs.reverse()) await stopPid(run.pid);
+    for (const run of runs.reverse())
+      await stopPid(run.pid, await processIdentity(run.pid));
     const state = db
       .prepare("SELECT state FROM pods WHERE id=?")
       .get(pod.id) as { state: PodRecord["state"] };
@@ -310,13 +341,23 @@ export async function up(
   }
 }
 
-async function stopPid(pid: number): Promise<void> {
+async function stopPid(
+  pid: number,
+  expectedStart: string | null,
+): Promise<void> {
+  if (!expectedStart || (await processIdentity(pid)) !== expectedStart) return;
   try {
     process.kill(process.platform === "win32" ? pid : -pid, "SIGTERM");
   } catch {
     return;
   }
-  await new Promise((resolve) => setTimeout(resolve, 1500));
+  const deadline = Date.now() + 5000;
+  while (
+    Date.now() < deadline &&
+    (await processIdentity(pid)) === expectedStart
+  )
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  if ((await processIdentity(pid)) !== expectedStart) return;
   try {
     process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL");
   } catch {
@@ -339,14 +380,17 @@ export async function down(configPath: string): Promise<PodRecord> {
     if (pod.state !== "stopping" && pod.state !== "stopped")
       transitionPod(db, pod.id, "stopping", "workpod down solicitado");
     for (const item of resources.reverse()) {
-      const metadata = JSON.parse(item.metadata_json) as { pid: number };
+      const metadata = JSON.parse(item.metadata_json) as {
+        pid: number;
+        started: string;
+      };
       const own = db
         .prepare(
           "SELECT owner_token FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
         )
         .get(pod.id, item.resource_key) as { owner_token: string } | undefined;
       if (own?.owner_token !== item.owner_token) continue;
-      await stopPid(metadata.pid);
+      await stopPid(metadata.pid, metadata.started);
       db.prepare(
         "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=? AND owner_token=?",
       ).run(pod.id, item.resource_key, item.owner_token);
@@ -384,6 +428,78 @@ export async function logs(configPath: string, lines = 100): Promise<string> {
       }
     }
     return parts.join("\n");
+  } finally {
+    db.close();
+  }
+}
+
+export async function destroy(
+  configPath: string,
+): Promise<{ podId: string; removed: string[] }> {
+  const { db, pod, config } = await podFor(configPath);
+  db.close();
+  await down(configPath);
+  const state = await openState();
+  const removed: string[] = [];
+  try {
+    const resources = state
+      .prepare(
+        "SELECT resource_key,metadata_json FROM pod_resources WHERE pod_id=? AND kind='postgres'",
+      )
+      .all(pod.id) as Array<{ resource_key: string; metadata_json: string }>;
+    for (const resource of resources) {
+      const svc = config.services[resource.resource_key];
+      if (!svc || svc.provider !== "postgres")
+        throw new Error(
+          `Provider PostgreSQL do recurso ${resource.resource_key} não existe na configuração atual; remoção bloqueada.`,
+        );
+      const metadata = JSON.parse(resource.metadata_json) as {
+        database: string;
+        role: string;
+        credentialPath: string;
+      };
+      const identity = JSON.parse(
+        await readFile(metadata.credentialPath, "utf8"),
+      ) as { database: string; role: string; password: string; url: string };
+      if (
+        identity.database !== metadata.database ||
+        identity.role !== metadata.role
+      )
+        throw new Error(
+          "Identidade da credencial PostgreSQL não corresponde ao registro; remoção bloqueada.",
+        );
+      const adminUrl = process.env[svc.admin_url_env];
+      if (!adminUrl)
+        throw new Error(
+          `Defina ${svc.admin_url_env} para remover o banco deste pod.`,
+        );
+      await removePostgres({ adminUrl, identity });
+      await unlink(metadata.credentialPath);
+      removed.push(`postgres:${resource.resource_key}`);
+    }
+    state.prepare("DELETE FROM pods WHERE id=?").run(pod.id);
+    removed.push(`pod:${pod.id}`);
+    return { podId: pod.id, removed };
+  } finally {
+    state.close();
+  }
+}
+
+export async function gcDryRun(): Promise<
+  Array<{ podId: string; state: string; resources: number; reason: string }>
+> {
+  const db = await openState();
+  try {
+    return db
+      .prepare(
+        "SELECT p.id AS podId,p.state,count(r.resource_key) AS resources,CASE WHEN p.state IN ('stopped','failed') THEN 'estado terminal; revisar recursos registrados antes de remover' ELSE 'pod ativo; nenhuma remoção automática' END AS reason FROM pods p LEFT JOIN pod_resources r ON r.pod_id=p.id GROUP BY p.id ORDER BY p.updated_at",
+      )
+      .all() as Array<{
+      podId: string;
+      state: string;
+      resources: number;
+      reason: string;
+    }>;
   } finally {
     db.close();
   }
