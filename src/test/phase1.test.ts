@@ -10,6 +10,7 @@ import {
   stat,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -22,6 +23,7 @@ import { getOrCreatePod, openState, transitionPod } from "../state/database.js";
 import { up, down, logs } from "../lifecycle/runtime.js";
 import { provisionPostgres, removePostgres } from "../lifecycle/postgres.js";
 import { allocatePort } from "../lifecycle/ports.js";
+import { topo } from "../lifecycle/runtime.js";
 
 const exec = promisify(execFile);
 const validConfig = `version: 1\nproject: sample\nservices:\n  api:\n    provider: process\n    command: npm run dev\n    cwd: .\n    env:\n      APP_MODE: dev\n    secret_env: []\n`;
@@ -60,6 +62,17 @@ test("config validates v1 and rejects unknown fields and dangling dependencies",
     ),
   );
   await assert.rejects(loadConfig(file), /missing/);
+});
+
+test("service dependency cycles are rejected before any process starts", async (t) => {
+  const dir = await tempDir(t),
+    path = join(dir, "workpod.yml");
+  await writeFile(
+    path,
+    "version: 1\nproject: cycle\nservices:\n  a:\n    provider: process\n    command: echo a\n    depends_on: [b]\n  b:\n    provider: process\n    command: echo b\n    depends_on: [a]\n",
+  );
+  const { config } = await loadConfig(path);
+  assert.throws(() => topo(config), /Ciclo de dependências/);
 });
 
 test("detects paths with spaces, nested cwd, linked worktrees and detached HEAD", async (t) => {
@@ -336,4 +349,35 @@ test("global port leases serialize concurrent pods across repositories", async (
     ),
   );
   assert.equal(new Set(leases).size, 5);
+});
+test("port allocator skips an externally occupied port and reports exhausted ranges", async (t) => {
+  const dir = await tempDir(t),
+    previous = process.env.XDG_STATE_HOME;
+  process.env.XDG_STATE_HOME = dir;
+  t.after(() => {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previous;
+  });
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const held = address.port;
+  try {
+    await assert.rejects(
+      allocatePort("occupied", "web", "http", [held, held]),
+      /Nenhuma porta disponível/,
+    );
+    const selected = await allocatePort("another", "web", "http", [
+      held,
+      held + 2,
+    ]);
+    assert.notEqual(selected, held);
+    assert.equal(
+      await allocatePort("another", "web", "http", [held, held + 2]),
+      selected,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
