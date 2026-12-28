@@ -238,7 +238,7 @@ test("lifecycle up waits for TCP health, captures logs and down stops the owned 
   const configPath = join(repo, "workpod.yml");
   await writeFile(
     configPath,
-    `version: 1\nproject: test\nservices:\n  web:\n    provider: process\n    command: node -e "const s=require('net').createServer();s.listen(Number(process.env.WORKPOD_PORT_HTTP),'127.0.0.1',()=>console.log('ready-marker'));setInterval(()=>{},1000)"\n    ports:\n      http: { range: [43000, 43100] }\n    healthcheck: { type: port, port: http, interval_ms: 50, timeout_ms: 3000 }\n`,
+    `version: 1\nproject: test\nservices:\n  web:\n    provider: process\n    command: node -e "const s=require('net').createServer();s.listen(Number(process.env.WORKPOD_PORT_HTTP),'127.0.0.1',()=>console.log('ready-marker '+process.env.APP_SECRET));setInterval(()=>{},1000)"\n    env: { APP_SECRET: private-value }\n    secret_env: [APP_SECRET]\n    ports:\n      http: { range: [43000, 43100] }\n    healthcheck: { type: port, port: http, interval_ms: 50, timeout_ms: 3000 }\n`,
   );
   await trustConfig(configPath, await readFile(configPath, "utf8"));
   const started = await up(configPath);
@@ -250,6 +250,7 @@ test("lifecycle up waits for TCP health, captures logs and down stops the owned 
     output = await logs(configPath);
   }
   assert.match(output, /ready-marker/);
+  assert.doesNotMatch(output, /private-value/);
   const stopped = await down(configPath);
   assert.equal(stopped.state, "stopped");
 });
