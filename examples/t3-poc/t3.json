@@ -1,0 +1,29 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Workpod: Up",
+      "command": "workpod trust approve --yes && workpod up",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Workpod: Status",
+      "command": "workpod status --json",
+      "icon": "play"
+    },
+    {
+      "name": "Workpod: Logs",
+      "command": "workpod logs --lines 50",
+      "icon": "debug"
+    },
+    {
+      "name": "Workpod: Down",
+      "command": "workpod down",
+      "icon": "build",
+      "runOnSettle": true
+    }
+  ]
+}
