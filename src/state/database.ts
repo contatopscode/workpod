@@ -135,6 +135,34 @@ export function transitionPod(
   update.immediate();
 }
 
+export function transitionPodIfNeeded(
+  db: Database.Database,
+  podId: string,
+  next: PodState,
+  reason: string,
+): boolean {
+  const update = db.transaction(() => {
+    const current = db
+      .prepare("SELECT state FROM pods WHERE id=?")
+      .get(podId) as { state: PodState } | undefined;
+    if (!current) throw new Error(`Pod não encontrado: ${podId}`);
+    if (current.state === next) return false;
+    if (!transitions[current.state].includes(next))
+      throw new Error(`Transição inválida: ${current.state} -> ${next}`);
+    const now = new Date().toISOString();
+    db.prepare("UPDATE pods SET state=?, updated_at=? WHERE id=?").run(
+      next,
+      now,
+      podId,
+    );
+    db.prepare(
+      "INSERT INTO lifecycle_events(pod_id, from_state, to_state, reason, created_at) VALUES (?,?,?,?,?)",
+    ).run(podId, current.state, next, reason, now);
+    return true;
+  });
+  return update.immediate();
+}
+
 export function getOrCreatePod(
   db: Database.Database,
   input: Omit<PodRecord, "id" | "created_at" | "updated_at" | "state">,

@@ -12,8 +12,10 @@ workpod destroy ./workpod.yml --yes
 workpod gc --dry-run --json
 ```
 
-Providers `process` iniciam comandos em cwd declarado, recebem env explícito,
-ports alocadas com lease SQLite e logs sob `.workpod/logs/` com rotação básica.
+Providers `process` iniciam comandos em cwd declarado por um supervisor separado
+da CLI. Recebem env explícito, portas alocadas com lease SQLite e logs sob
+`.workpod/logs/` com redaction e rotação básica. O comando `up` retorna depois
+do healthcheck, enquanto o supervisor mantém os serviços em execução.
 Dependências iniciam em ordem topológica. Healthchecks TCP e HTTP repetem até o
 timeout. Processos recebem SIGTERM e, se continuarem ativos, SIGKILL após cinco
 segundos. O PID é associado ao horário de início reportado por `ps` para evitar
@@ -28,20 +30,25 @@ exige `--yes`. Templates não são removidos. GC ainda é apenas inventário dry
 ## Validação
 
 CI usa PostgreSQL 16 temporário e executa teste real de clone do template,
-validação do banco/role e remoção. Sem `WORKPOD_TEST_POSTGRES_URL`, esse teste é
-marcado como skipped localmente; o teste de contrato usa um executável `psql`
-simulado. A suíte inclui cinco leases concorrentes, ciclo real de processo,
-healthcheck, captura de logs, down, ownership, trust e permissões.
+validação do banco/role e remoção. Também sobe cinco pods reais em cinco
+worktrees de dois repositórios, em paralelo, verifica exclusividade de portas,
+databases e roles, comprova a injeção de `DATABASE_URL` e sua redaction nos logs,
+faz down/re-up/destroy simultâneos e confirma a ausência de pods, leases,
+databases e roles remanescentes. Sem `WORKPOD_TEST_POSTGRES_URL`, testes de
+integração PostgreSQL são skipped localmente; o teste de contrato usa um
+executável `psql` simulado.
 
 ## Limites
 
 - Uma porta é sondada e registrada globalmente no SQLite, mas não permanece
-  bindada pelo alocador enquanto o processo inicia; o lease evita que dois pods
-  Workpod escolham a mesma, mas não elimina disputa com processos externos.
-- A recuperação descarta registros cujo PID/start marker não corresponde e
-  bloqueia `up` quando um processo registrado continua vivo. Um crash entre
-  spawn e persistência ainda exige reconciliação adicional.
-- Não há serviço opcional/degraded, backoff exponencial configurável, env file
-  genérico, nem cenário de cinco `up` completos em repositórios distintos.
+  bindada pelo alocador enquanto o processo inicia. O runtime tenta novamente
+  após `EADDRINUSE`; a janela entre a sondagem e o bind continua existindo.
+- A recuperação verifica os marcadores de início dos processos mesmo quando o
+  pod estava `healthy`, remove registros stale e relança serviços ausentes. Um
+  crash entre o spawn do supervisor e a persistência do registro ainda precisa
+  de fault injection e reconciliação dedicada.
+- Não há serviço opcional/degraded, backoff exponencial configurável ou env file
+  genérico. As credenciais PostgreSQL ficam no diretório de estado, fora do repo,
+  e são injetadas no subprocesso sem gerar `.env` no worktree.
 - O teste real PostgreSQL valida o caso feliz; faltam cenários integrados de
   template ocupado, privilégio insuficiente, conexão inválida e disco baixo.
