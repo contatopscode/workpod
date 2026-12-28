@@ -350,7 +350,6 @@ test("global port leases serialize concurrent pods across repositories", async (
   );
   assert.equal(new Set(leases).size, 5);
 });
-
 test("port allocator skips an externally occupied port and reports exhausted ranges", async (t) => {
   const dir = await tempDir(t),
     previous = process.env.XDG_STATE_HOME;
