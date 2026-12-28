@@ -13,6 +13,7 @@ import { redactText } from "./security/redact.js";
 import { getOrCreatePod, openState, listPods } from "./state/database.js";
 import { runDoctor } from "./doctor.js";
 import { redactEnvironment } from "./security/redact.js";
+import { destroy, down, gcDryRun, logs, up } from "./lifecycle/runtime.js";
 
 const program = new Command();
 program
@@ -264,6 +265,113 @@ program
       db.close();
     }
   });
+
+program
+  .command("up [path]")
+  .description("Inicia os serviços do worktree após validar trust")
+  .option("--json")
+  .action(async (path = CONFIG_FILENAME, { json }: { json?: boolean }) => {
+    try {
+      const result = await up(path);
+      output(
+        json
+          ? result
+          : `Pod ${result.pod.id}: ${result.pod.state}\n${result.services.map((service) => `${service.name} pid=${service.pid} logs=${service.log}`).join("\n")}`,
+        Boolean(json),
+      );
+    } catch (error) {
+      fail(error);
+    }
+  });
+program
+  .command("down [path]")
+  .description("Encerra processos pertencentes ao pod atual")
+  .option("--json")
+  .action(async (path = CONFIG_FILENAME, { json }: { json?: boolean }) => {
+    try {
+      const pod = await down(path);
+      output(json ? pod : `Pod ${pod.id}: ${pod.state}`, Boolean(json));
+    } catch (error) {
+      fail(error);
+    }
+  });
+program
+  .command("logs [path]")
+  .description("Exibe logs locais dos serviços")
+  .option("-n, --lines <count>", "Número de linhas", "100")
+  .action(async (path = CONFIG_FILENAME, { lines }: { lines: string }) => {
+    try {
+      process.stdout.write(
+        `${await logs(path, Math.max(1, Number(lines) || 100))}\n`,
+      );
+    } catch (error) {
+      fail(error);
+    }
+  });
+program
+  .command("ls")
+  .description("Alias de status")
+  .option("--json")
+  .action(async ({ json }: { json?: boolean }) => {
+    const db = await openState();
+    try {
+      const pods = listPods(db);
+      output(
+        json
+          ? pods
+          : pods.length
+            ? pods
+                .map(
+                  (pod) =>
+                    `${pod.id} ${pod.state} ${pod.worktree_path} [${pod.branch ?? "detached"}]`,
+                )
+                .join("\n")
+            : "Nenhum pod registrado.",
+        Boolean(json),
+      );
+    } finally {
+      db.close();
+    }
+  });
+program
+  .command("destroy [path]")
+  .description("Remove pod e recursos registrados; requer confirmação")
+  .option("--yes", "Confirma a remoção")
+  .option("--json")
+  .action(
+    async (
+      path = CONFIG_FILENAME,
+      { yes, json }: { yes?: boolean; json?: boolean },
+    ) => {
+      if (!yes)
+        fail(
+          "destroy é destrutivo; revise os recursos e execute novamente com --yes.",
+        );
+      try {
+        const result = await destroy(path);
+        output(
+          json
+            ? result
+            : `Pod ${result.podId} removido: ${result.removed.join(", ")}`,
+          Boolean(json),
+        );
+      } catch (error) {
+        fail(error);
+      }
+    },
+  );
+program
+  .command("gc")
+  .description("Lista recursos que precisam de reconciliação")
+  .option("--dry-run", "Somente lista recursos")
+  .option("--json")
+  .action(
+    async ({ dryRun: dryRun, json }: { dryRun?: boolean; json?: boolean }) => {
+      if (!dryRun)
+        fail("GC efetivo está bloqueado nesta versão; use --dry-run.");
+      output(await gcDryRun(), Boolean(json));
+    },
+  );
 
 program.showHelpAfterError();
 program.parseAsync(process.argv).catch((error: unknown) => {

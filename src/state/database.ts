@@ -25,7 +25,7 @@ export type PodState =
   | "stopped"
   | "failed";
 const transitions: Record<PodState, PodState[]> = {
-  creating: ["starting", "failed"],
+  creating: ["starting", "failed", "stopping"],
   starting: ["healthy", "degraded", "stopping", "failed"],
   healthy: ["degraded", "stopping", "failed"],
   degraded: ["starting", "healthy", "stopping", "failed"],
