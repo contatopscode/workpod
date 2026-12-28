@@ -148,8 +148,28 @@ export async function up(
   const generatedEnv: Record<string, string> = {};
   try {
     if (pod.state === "healthy") return { pod, services: [] };
+    const recorded = db
+      .prepare(
+        "SELECT resource_key,metadata_json FROM pod_resources WHERE pod_id=? AND kind='process'",
+      )
+      .all(pod.id) as Array<{ resource_key: string; metadata_json: string }>;
+    for (const item of recorded) {
+      const metadata = JSON.parse(item.metadata_json) as {
+        pid: number;
+        started: string;
+      };
+      if ((await processIdentity(metadata.pid)) === metadata.started)
+        throw new Error(
+          `Serviço ${item.resource_key} já está ativo no PID registrado; execute down antes de reconciliar.`,
+        );
+      db.prepare(
+        "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
+      ).run(pod.id, item.resource_key);
+      db.prepare(
+        "UPDATE pod_services SET state='stopped',detail='processo anterior não encontrado',updated_at=? WHERE pod_id=? AND name=?",
+      ).run(new Date().toISOString(), pod.id, item.resource_key);
+    }
     if (
-      pod.state === "starting" ||
       pod.state === "creating" ||
       pod.state === "stopped" ||
       pod.state === "failed" ||
@@ -323,8 +343,16 @@ export async function up(
       services: runs,
     };
   } catch (error) {
-    for (const run of runs.reverse())
+    for (const run of runs.reverse()) {
       await stopPid(run.pid, await processIdentity(run.pid));
+      db.prepare(
+        "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
+      ).run(pod.id, run.name);
+      db.prepare(
+        "UPDATE pod_services SET state='failed',detail=?,updated_at=? WHERE pod_id=? AND name=?",
+      ).run(String(error), new Date().toISOString(), pod.id, run.name);
+    }
+    db.prepare("DELETE FROM port_leases WHERE pod_id=?").run(pod.id);
     const state = db
       .prepare("SELECT state FROM pods WHERE id=?")
       .get(pod.id) as { state: PodRecord["state"] };

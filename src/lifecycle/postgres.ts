@@ -1,10 +1,8 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, writeFile, chmod } from "node:fs/promises";
 import { dirname } from "node:path";
 
-const run = promisify(execFile);
 type PgIdentity = {
   database: string;
   role: string;
@@ -38,8 +36,8 @@ async function psql(
     PGPASSWORD: admin.password,
     PGSSLMODE: admin.sslmode,
   };
-  try {
-    const { stdout } = await run(
+  return new Promise((resolve, reject) => {
+    const child = spawn(
       "psql",
       [
         "-X",
@@ -56,19 +54,38 @@ async function psql(
         admin.user,
         "-d",
         database,
-        "-c",
-        sql,
       ],
-      { encoding: "utf8", timeout: 15000, maxBuffer: 1024 * 1024, env },
+      { env, stdio: ["pipe", "pipe", "pipe"] },
     );
-    return stdout.trim();
-  } catch (cause) {
-    const err = cause as NodeJS.ErrnoException & { stderr?: string };
-    throw new Error(
-      `PostgreSQL falhou em ${database}: ${(err.stderr ?? err.message).replaceAll(admin.password, "[REDACTED]").slice(0, 1000)}`,
-      { cause },
-    );
-  }
+    let stdout = "",
+      stderr = "";
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
+    child.stdout
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => (stdout += chunk));
+    child.stderr
+      .setEncoding("utf8")
+      .on("data", (chunk: string) => (stderr += chunk));
+    child.once("error", (cause) => {
+      clearTimeout(timer);
+      reject(
+        new Error(`Não foi possível executar psql: ${cause.message}`, {
+          cause,
+        }),
+      );
+    });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(stdout.trim());
+      else
+        reject(
+          new Error(
+            `PostgreSQL falhou em ${database}: ${stderr.replaceAll(admin.password, "[REDACTED]").slice(0, 1000)}`,
+          ),
+        );
+    });
+    child.stdin.end(`${sql};\n`);
+  });
 }
 
 export async function provisionPostgres(input: {
@@ -103,7 +120,6 @@ export async function provisionPostgres(input: {
     url.username = role;
     url.password = password;
     url.pathname = `/${database}`;
-    url.search = "";
     identity = { database, role, password, url: url.toString() };
     await mkdir(dirname(path), { recursive: true, mode: 0o700 });
     await writeFile(path, `${JSON.stringify(identity)}\n`, {
@@ -117,6 +133,7 @@ export async function provisionPostgres(input: {
     "postgres",
     `SELECT 1 FROM pg_roles WHERE rolname=${quoteLiteral(identity.role)}`,
   );
+  const roleCreated = !exists;
   if (!exists)
     await psql(
       admin,
@@ -134,13 +151,28 @@ export async function provisionPostgres(input: {
     "postgres",
     `SELECT 1 FROM pg_database WHERE datname=${quoteLiteral(identity.database)}`,
   );
-  if (!dbExists)
-    await psql(
-      admin,
-      "postgres",
-      `CREATE DATABASE ${quoteIdentifier(identity.database)} TEMPLATE ${quoteIdentifier(input.template)} OWNER ${quoteIdentifier(identity.role)}`,
-    );
-  else {
+  if (!dbExists) {
+    try {
+      await psql(
+        admin,
+        "postgres",
+        `CREATE DATABASE ${quoteIdentifier(identity.database)} TEMPLATE ${quoteIdentifier(input.template)} OWNER ${quoteIdentifier(identity.role)}`,
+      );
+    } catch (error) {
+      if (roleCreated) {
+        try {
+          await psql(
+            admin,
+            "postgres",
+            `DROP ROLE IF EXISTS ${quoteIdentifier(identity.role)}`,
+          );
+        } catch {
+          /* keep provider error */
+        }
+      }
+      throw error;
+    }
+  } else {
     const owner = await psql(
       admin,
       "postgres",
