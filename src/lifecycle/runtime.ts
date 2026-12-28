@@ -18,6 +18,7 @@ import {
   getOrCreatePod,
   openState,
   transitionPod,
+  transitionPodIfNeeded,
   type PodRecord,
 } from "../state/database.js";
 
@@ -31,6 +32,35 @@ type ServiceRun = {
 };
 const children = new Map<string, ChildProcess>();
 const execFileAsync = promisify(execFile);
+const supervisorSource = String.raw`
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const config = JSON.parse(process.env.WORKPOD_SUPERVISOR_CONFIG);
+delete process.env.WORKPOD_SUPERVISOR_CONFIG;
+const notify = message => { try { if (process.connected) process.send(message); } catch {} };
+const redact = input => config.secrets.reduce((value, secret) => secret ? value.split(secret).join('[REDACTED]') : value, input)
+  .replace(/(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?):\/\/[^:\s/@]+:)[^\s/@]+(@)/gi, '$1[REDACTED]$2')
+  .replace(/(\bBearer\s+)[A-Za-z0-9._~+\/-]+=*/gi, '$1[REDACTED]');
+const writeLog = chunk => {
+  fs.mkdirSync(require('node:path').dirname(config.log), { recursive: true, mode: 0o700 });
+  const safe = Buffer.from(redact(chunk.toString('utf8')));
+  try {
+    if (fs.statSync(config.log).size + safe.length > 1048576) {
+      const old = fs.readFileSync(config.log);
+      fs.writeFileSync(config.log, old.subarray(Math.max(0, old.length - 524288)), { mode: 0o600 });
+    }
+  } catch {}
+  fs.appendFileSync(config.log, safe, { mode: 0o600 });
+  fs.chmodSync(config.log, 0o600);
+};
+const child = spawn(config.command, { cwd: config.cwd, env: config.env, shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
+let stderr = '';
+child.stdout.on('data', writeLog);
+child.stderr.on('data', chunk => { stderr += chunk.toString('utf8').slice(0, 16384); writeLog(chunk); });
+child.once('spawn', () => notify({ type: 'started' }));
+child.once('error', error => { stderr += error.message; notify({ type: 'exit', code: 1, signal: null, stderr }); });
+child.once('close', (code, signal) => { notify({ type: 'exit', code, signal, stderr }); process.exitCode = code || (signal ? 1 : 0); });
+`;
 
 async function processIdentity(pid: number): Promise<string | null> {
   try {
@@ -153,34 +183,53 @@ export async function up(
   const runs: ServiceRun[] = [];
   const generatedEnv: Record<string, string> = {};
   try {
-    if (pod.state === "healthy") return { pod, services: [] };
     const recorded = db
       .prepare(
         "SELECT resource_key,metadata_json FROM pod_resources WHERE pod_id=? AND kind='process'",
       )
       .all(pod.id) as Array<{ resource_key: string; metadata_json: string }>;
+    let recoveredProcess = false;
+    const activeProcesses = new Set<string>();
     for (const item of recorded) {
       const metadata = JSON.parse(item.metadata_json) as {
         pid: number;
         started: string;
       };
-      if ((await processIdentity(metadata.pid)) === metadata.started)
-        throw new Error(
-          `Serviço ${item.resource_key} já está ativo no PID registrado; execute down antes de reconciliar.`,
-        );
+      if ((await processIdentity(metadata.pid)) === metadata.started) {
+        activeProcesses.add(item.resource_key);
+        continue;
+      }
+      recoveredProcess = true;
       db.prepare(
         "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
       ).run(pod.id, item.resource_key);
       db.prepare(
         "UPDATE pod_services SET state='stopped',detail='processo anterior não encontrado',updated_at=? WHERE pod_id=? AND name=?",
       ).run(new Date().toISOString(), pod.id, item.resource_key);
+      const hasPortLeases = db
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='port_leases'",
+        )
+        .get();
+      if (hasPortLeases)
+        db.prepare("DELETE FROM port_leases WHERE pod_id=? AND service=?").run(
+          pod.id,
+          item.resource_key,
+        );
     }
-    if (
-      pod.state === "creating" ||
-      pod.state === "stopped" ||
-      pod.state === "failed" ||
-      pod.state === "degraded"
-    )
+    if (pod.state === "healthy" && !recoveredProcess)
+      return { pod, services: [] };
+    if (pod.state === "healthy" && recoveredProcess)
+      transitionPod(
+        db,
+        pod.id,
+        "failed",
+        "processo registrado não está mais ativo; reconciliando",
+      );
+    const current = db
+      .prepare("SELECT state FROM pods WHERE id=?")
+      .get(pod.id) as { state: PodRecord["state"] };
+    if (current.state !== "starting")
       transitionPod(db, pod.id, "starting", "workpod up solicitado");
     const order = topo(config);
     for (const name of order) {
@@ -228,8 +277,9 @@ export async function up(
         );
         continue;
       }
+      if (activeProcesses.has(name)) continue;
       const cwd = resolve(dirname(resolve(configPath)), service.cwd ?? ".");
-      const allocated: Record<string, number> = {};
+      let allocated: Record<string, number> = {};
       for (const [portName, spec] of Object.entries(
         service.ports as Record<
           string,
@@ -242,7 +292,7 @@ export async function up(
           portName,
           spec.port ? [spec.port, spec.port] : spec.range!,
         );
-      const env: NodeJS.ProcessEnv = {
+      const makeEnv = (): NodeJS.ProcessEnv => ({
         ...process.env,
         ...service.env,
         ...generatedEnv,
@@ -253,10 +303,7 @@ export async function up(
             String(value),
           ]),
         ),
-      };
-      const secretValues = service.secret_env
-        .map((key) => env[key])
-        .filter((value): value is string => typeof value === "string");
+      });
       const log = join(
           dirname(resolve(configPath)),
           ".workpod",
@@ -264,78 +311,186 @@ export async function up(
           `${pod.id}-${name}.log`,
         ),
         owner = randomUUID();
-      const child = spawn(service.command, {
-        cwd,
-        env,
-        shell: true,
-        detached: process.platform !== "win32",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (!child.pid) throw new Error(`Falha ao iniciar serviço ${name}.`);
-      const started = await processIdentity(child.pid);
-      if (!started) {
-        child.kill("SIGTERM");
-        throw new Error(
-          `Não foi possível identificar o processo ${name} após iniciar.`,
-        );
-      }
-      children.set(`${pod.id}:${name}`, child);
-      child.stdout?.on(
-        "data",
-        (chunk: Buffer) => void appendRotated(log, chunk, secretValues),
-      );
-      child.stderr?.on(
-        "data",
-        (chunk: Buffer) => void appendRotated(log, chunk, secretValues),
-      );
-      const run = {
-        name,
-        pid: child.pid,
-        command: service.command,
-        cwd,
-        log,
-        owner,
-      };
-      runs.push(run);
-      db.prepare(
-        "INSERT OR REPLACE INTO pod_services(pod_id,name,state,detail,updated_at) VALUES(?,?,?,?,?)",
-      ).run(pod.id, name, "starting", null, new Date().toISOString());
-      db.prepare(
-        "INSERT OR REPLACE INTO pod_resources(pod_id,kind,resource_key,owner_token,metadata_json,created_at) VALUES(?,?,?,?,?,?)",
-      ).run(
-        pod.id,
-        "process",
-        name,
-        owner,
-        JSON.stringify({
+      const secretEnv = makeEnv();
+      const secretValues = service.secret_env
+        .map((key) => secretEnv[key])
+        .filter((value): value is string => typeof value === "string");
+      let child: ChildProcess | undefined,
+        run: ServiceRun | undefined,
+        ready = false,
+        supervisorExited = false;
+      for (let attempt = 0; attempt < 4 && !ready; attempt++) {
+        const env = makeEnv();
+        let childStderr = "";
+        const supervisorEnv = {
+          ...process.env,
+          WORKPOD_SUPERVISOR_CONFIG: JSON.stringify({
+            command: service.command,
+            cwd,
+            env,
+            log,
+            secrets: secretValues,
+          }),
+        };
+        child = spawn(process.execPath, ["-e", supervisorSource], {
+          cwd,
+          env: supervisorEnv,
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        });
+        if (!child.pid) throw new Error(`Falha ao iniciar serviço ${name}.`);
+        let resolveStarted!: () => void, rejectStarted!: (error: Error) => void;
+        const managerStarted = new Promise<void>((resolve, reject) => {
+          resolveStarted = resolve;
+          rejectStarted = reject;
+        });
+        child.on("message", (message: unknown) => {
+          if (!message || typeof message !== "object") return;
+          const event = message as {
+            type?: string;
+            stderr?: string;
+            code?: number | null;
+            signal?: string | null;
+          };
+          if (event.type === "started") resolveStarted();
+          if (event.type === "exit") {
+            supervisorExited = true;
+            childStderr = event.stderr ?? "";
+            rejectStarted(
+              new Error(
+                `Serviço ${name} encerrou durante a inicialização (code=${event.code ?? "null"}, signal=${event.signal ?? "null"}).`,
+              ),
+            );
+          }
+        });
+        child.once("error", (error) => {
+          supervisorExited = true;
+          rejectStarted(error);
+        });
+        let startTimer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            managerStarted,
+            new Promise<never>(
+              (_, reject) =>
+                (startTimer = setTimeout(
+                  () =>
+                    reject(
+                      new Error(`Supervisor do serviço ${name} não iniciou.`),
+                    ),
+                  5000,
+                )),
+            ),
+          ]);
+        } catch (error) {
+          if (child.pid)
+            await stopPid(child.pid, await processIdentity(child.pid));
+          if (
+            !/EADDRINUSE|address already in use/i.test(childStderr) ||
+            attempt === 3
+          )
+            throw error;
+          for (const [portName, spec] of Object.entries(
+            service.ports as Record<
+              string,
+              { port?: number; range?: [number, number] }
+            >,
+          ))
+            allocated[portName] = await allocatePort(
+              pod.id,
+              name,
+              portName,
+              spec.port ? [spec.port, spec.port] : spec.range!,
+            );
+          continue;
+        } finally {
+          if (startTimer) clearTimeout(startTimer);
+        }
+        const started = await processIdentity(child.pid);
+        if (!started)
+          throw new Error(
+            `Não foi possível identificar o processo ${name} após iniciar.`,
+          );
+        children.set(`${pod.id}:${name}`, child);
+        run = {
+          name,
           pid: child.pid,
-          started,
           command: service.command,
           cwd,
           log,
-        }),
-        new Date().toISOString(),
-      );
-      let ready = !service.healthcheck;
-      if (service.healthcheck) {
-        const deadline = Date.now() + service.healthcheck.timeout_ms;
-        while (Date.now() < deadline && child.exitCode === null) {
-          if (await health(service, allocated, cwd)) {
-            ready = true;
-            break;
-          }
-          await new Promise((resolve) =>
-            setTimeout(resolve, service.healthcheck!.interval_ms),
-          );
-        }
-      }
-      if (!ready)
-        throw new Error(
-          `Healthcheck expirou para ${name}; consulte workpod logs.`,
+          owner,
+        };
+        runs.push(run);
+        db.prepare(
+          "INSERT OR REPLACE INTO pod_services(pod_id,name,state,detail,updated_at) VALUES(?,?,?,?,?)",
+        ).run(pod.id, name, "starting", null, new Date().toISOString());
+        db.prepare(
+          "INSERT OR REPLACE INTO pod_resources(pod_id,kind,resource_key,owner_token,metadata_json,created_at) VALUES(?,?,?,?,?,?)",
+        ).run(
+          pod.id,
+          "process",
+          name,
+          owner,
+          JSON.stringify({
+            pid: child.pid,
+            started,
+            command: service.command,
+            cwd,
+            log,
+          }),
+          new Date().toISOString(),
         );
+        if (service.healthcheck) {
+          const deadline = Date.now() + service.healthcheck.timeout_ms;
+          while (Date.now() < deadline && !supervisorExited) {
+            if (await health(service, allocated, cwd)) {
+              await new Promise((resolve) => setTimeout(resolve, 100));
+              ready = !supervisorExited;
+              break;
+            }
+            await new Promise((resolve) =>
+              setTimeout(resolve, service.healthcheck!.interval_ms),
+            );
+          }
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          ready = !supervisorExited;
+        }
+        if (ready) break;
+        const eaddrinuse = /EADDRINUSE|address already in use/i.test(
+          childStderr,
+        );
+        await stopPid(child.pid, started);
+        runs.pop();
+        db.prepare(
+          "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=? AND owner_token=?",
+        ).run(pod.id, name, owner);
+        if (!eaddrinuse || attempt === 3) {
+          const reason = service.healthcheck
+            ? `Healthcheck expirou para ${name}; consulte workpod logs.`
+            : `Serviço ${name} encerrou antes de ficar saudável.`;
+          throw new Error(reason);
+        }
+        for (const [portName, spec] of Object.entries(
+          service.ports as Record<
+            string,
+            { port?: number; range?: [number, number] }
+          >,
+        ))
+          allocated[portName] = await allocatePort(
+            pod.id,
+            name,
+            portName,
+            spec.port ? [spec.port, spec.port] : spec.range!,
+          );
+      }
+      if (!ready || !child || !run)
+        throw new Error(`Serviço ${name} não ficou saudável após tentativas.`);
       db.prepare(
         "UPDATE pod_services SET state='healthy',updated_at=? WHERE pod_id=? AND name=?",
       ).run(new Date().toISOString(), pod.id, name);
+      child.disconnect();
+      child.unref();
     }
     const refreshed = db
       .prepare("SELECT state FROM pods WHERE id=?")
@@ -353,7 +508,15 @@ export async function up(
     };
   } catch (error) {
     for (const run of runs.reverse()) {
-      await stopPid(run.pid, await processIdentity(run.pid));
+      const registered = db
+        .prepare(
+          "SELECT metadata_json FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
+        )
+        .get(pod.id, run.name) as { metadata_json: string } | undefined;
+      const expectedStart = registered
+        ? (JSON.parse(registered.metadata_json) as { started: string }).started
+        : null;
+      await stopPid(run.pid, expectedStart);
       db.prepare(
         "DELETE FROM pod_resources WHERE pod_id=? AND kind='process' AND resource_key=?",
       ).run(pod.id, run.name);
@@ -361,7 +524,13 @@ export async function up(
         "UPDATE pod_services SET state='failed',detail=?,updated_at=? WHERE pod_id=? AND name=?",
       ).run(String(error), new Date().toISOString(), pod.id, run.name);
     }
-    db.prepare("DELETE FROM port_leases WHERE pod_id=?").run(pod.id);
+    const hasPortLeases = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='port_leases'",
+      )
+      .get();
+    if (hasPortLeases)
+      db.prepare("DELETE FROM port_leases WHERE pod_id=?").run(pod.id);
     const state = db
       .prepare("SELECT state FROM pods WHERE id=?")
       .get(pod.id) as { state: PodRecord["state"] };
@@ -414,8 +583,7 @@ export async function down(configPath: string): Promise<PodRecord> {
       owner_token: string;
       metadata_json: string;
     }>;
-    if (pod.state !== "stopping" && pod.state !== "stopped")
-      transitionPod(db, pod.id, "stopping", "workpod down solicitado");
+    transitionPodIfNeeded(db, pod.id, "stopping", "workpod down solicitado");
     for (const item of resources.reverse()) {
       const metadata = JSON.parse(item.metadata_json) as {
         pid: number;
@@ -435,9 +603,14 @@ export async function down(configPath: string): Promise<PodRecord> {
         "UPDATE pod_services SET state='stopped',updated_at=? WHERE pod_id=? AND name=?",
       ).run(new Date().toISOString(), pod.id, item.resource_key);
     }
-    db.prepare("DELETE FROM port_leases WHERE pod_id=?").run(pod.id);
-    if (pod.state !== "stopped")
-      transitionPod(db, pod.id, "stopped", "processos encerrados");
+    const hasPortLeases = db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='port_leases'",
+      )
+      .get();
+    if (hasPortLeases)
+      db.prepare("DELETE FROM port_leases WHERE pod_id=?").run(pod.id);
+    transitionPodIfNeeded(db, pod.id, "stopped", "processos encerrados");
     return db.prepare("SELECT * FROM pods WHERE id=?").get(pod.id) as PodRecord;
   } finally {
     db.close();

@@ -268,6 +268,125 @@ test("lifecycle up waits for TCP health, captures logs and down stops the owned 
   assert.equal(stopped.state, "stopped");
 });
 
+test("up reconciles a dead process from a previously healthy pod", async (t) => {
+  const dir = await tempDir(t),
+    repo = join(dir, "repo"),
+    originalCwd = process.cwd(),
+    oldState = process.env.XDG_STATE_HOME,
+    oldConfig = process.env.XDG_CONFIG_HOME;
+  await mkdir(repo);
+  await exec("git", ["init", repo]);
+  await exec(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo },
+  );
+  process.chdir(repo);
+  process.env.XDG_STATE_HOME = join(dir, "state");
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  t.after(() => {
+    process.chdir(originalCwd);
+    if (oldState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = oldState;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = oldConfig;
+  });
+  const configPath = join(repo, "workpod.yml");
+  await writeFile(
+    configPath,
+    `version: 1\nproject: recovery\nservices:\n  worker:\n    provider: process\n    command: node -e "console.log('recovered');setInterval(()=>{},1000)"\n    ports: { http: { range: [43200, 43220] } }\n`,
+  );
+  await trustConfig(configPath, await readFile(configPath, "utf8"));
+  const first = await up(configPath);
+  assert.equal(first.pod.state, "healthy");
+  process.kill(
+    process.platform === "win32"
+      ? first.services[0]!.pid
+      : -first.services[0]!.pid,
+    "SIGKILL",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const recovered = await up(configPath);
+  assert.equal(recovered.pod.id, first.pod.id);
+  assert.equal(recovered.pod.state, "healthy");
+  assert.equal(recovered.services.length, 1);
+  const db = await openState();
+  try {
+    assert.equal(
+      (
+        db
+          .prepare(
+            "SELECT count(*) AS n FROM pod_resources WHERE pod_id=? AND kind='process'",
+          )
+          .get(first.pod.id) as { n: number }
+      ).n,
+      1,
+    );
+    assert.equal(
+      (
+        db
+          .prepare("SELECT count(*) AS n FROM port_leases WHERE pod_id=?")
+          .get(first.pod.id) as { n: number }
+      ).n,
+      1,
+    );
+  } finally {
+    db.close();
+  }
+  const stopped = await Promise.all([down(configPath), down(configPath)]);
+  assert.ok(stopped.every((pod) => pod.state === "stopped"));
+});
+
+test("up rejects a process that exits during startup instead of marking it healthy", async (t) => {
+  const dir = await tempDir(t),
+    repo = join(dir, "repo"),
+    originalCwd = process.cwd(),
+    oldState = process.env.XDG_STATE_HOME,
+    oldConfig = process.env.XDG_CONFIG_HOME;
+  await mkdir(repo);
+  await exec("git", ["init", repo]);
+  await exec(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo },
+  );
+  process.chdir(repo);
+  process.env.XDG_STATE_HOME = join(dir, "state");
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  t.after(() => {
+    process.chdir(originalCwd);
+    if (oldState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = oldState;
+    if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = oldConfig;
+  });
+  const configPath = join(repo, "workpod.yml");
+  await writeFile(
+    configPath,
+    'version: 1\nproject: fail-fast\nservices:\n  worker:\n    provider: process\n    command: node -e "process.exit(7)"\n',
+  );
+  await trustConfig(configPath, await readFile(configPath, "utf8"));
+  await assert.rejects(up(configPath), /encerrou antes de ficar saudável/);
+});
+
 test("Postgres provider provisions isolated role/database and saves app URL with 0600 mode", async (t) => {
   const dir = await tempDir(t),
     bin = join(dir, "bin");
@@ -381,3 +500,297 @@ test("port allocator skips an externally occupied port and reports exhausted ran
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test("CLI JSON lifecycle supports trust, up/status/logs/down/re-up/destroy without human text on stdout", async (t) => {
+  const dir = await tempDir(t),
+    repo = join(dir, "repo"),
+    originalCwd = process.cwd();
+  await mkdir(repo);
+  await exec("git", ["init", repo]);
+  await exec(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo },
+  );
+  const env = {
+    ...process.env,
+    XDG_STATE_HOME: join(dir, "state"),
+    XDG_CONFIG_HOME: join(dir, "config"),
+  };
+  const config = join(repo, "workpod.yml"),
+    cli = join(originalCwd, "src", "cli.ts");
+  await writeFile(
+    config,
+    `version: 1\nproject: cli-test\nservices:\n  worker:\n    provider: process\n    command: node -e "console.log('cli-marker');setInterval(()=>{},1000)"\n`,
+  );
+  const command = async (...args: string[]) =>
+    await exec(
+      join(originalCwd, "node_modules", ".bin", "tsx"),
+      [cli, ...args],
+      {
+        cwd: repo,
+        env,
+        encoding: "utf8",
+        timeout: 15000,
+      },
+    );
+  const approved = await command("trust", "approve", config, "--yes", "--json");
+  assert.deepEqual(JSON.parse(approved.stdout), {
+    path: config,
+    trusted: true,
+  });
+  const up1 = JSON.parse((await command("up", config, "--json")).stdout);
+  assert.equal(up1.pod.state, "healthy");
+  const status = JSON.parse((await command("status", "--json")).stdout);
+  assert.equal(status[0].id, up1.pod.id);
+  let log = "";
+  for (let i = 0; i < 30 && !log.includes("cli-marker"); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    log = (await command("logs", config)).stdout;
+  }
+  assert.match(log, /cli-marker/);
+  assert.equal(
+    JSON.parse((await command("down", config, "--json")).stdout).state,
+    "stopped",
+  );
+  assert.equal(
+    JSON.parse((await command("up", config, "--json")).stdout).pod.state,
+    "healthy",
+  );
+  const destroyed = JSON.parse(
+    (await command("destroy", config, "--yes", "--json")).stdout,
+  );
+  assert.equal(destroyed.podId, up1.pod.id);
+  const gcBefore = await command("gc", "--dry-run", "--json");
+  assert.deepEqual(JSON.parse(gcBefore.stdout), []);
+  assert.equal((await command("status", "--json")).stdout.trim(), "[]");
+  const invalid = join(repo, "invalid.yml");
+  await writeFile(invalid, "version: 1\nservices: {}\nunknown: true\n");
+  await assert.rejects(command("config", "validate", invalid, "--json"));
+  assert.deepEqual(
+    JSON.parse((await command("gc", "--dry-run", "--json")).stdout),
+    [],
+  );
+});
+
+test(
+  "five concurrent real pods isolate ports, Postgres and teardown across two repositories",
+  { skip: !process.env.WORKPOD_TEST_POSTGRES_URL },
+  async (t) => {
+    const dir = await tempDir(t),
+      originalCwd = process.cwd(),
+      oldState = process.env.XDG_STATE_HOME,
+      oldConfig = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_STATE_HOME = join(dir, "state");
+    process.env.XDG_CONFIG_HOME = join(dir, "config");
+    t.after(() => {
+      if (oldState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = oldState;
+      if (oldConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = oldConfig;
+    });
+    const repos = [join(dir, "repo-a"), join(dir, "repo-b")];
+    for (const repo of repos) {
+      await mkdir(repo);
+      await exec("git", ["init", repo]);
+      await exec(
+        "git",
+        [
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--allow-empty",
+          "-m",
+          "init",
+        ],
+        { cwd: repo },
+      );
+    }
+    const worktrees = [
+      repos[0]!,
+      join(dir, "a-1"),
+      join(dir, "a-2"),
+      repos[1]!,
+      join(dir, "b-1"),
+    ];
+    await exec("git", ["worktree", "add", "-b", "pod/a1", worktrees[1]!], {
+      cwd: repos[0],
+    });
+    await exec("git", ["worktree", "add", "-b", "pod/a2", worktrees[2]!], {
+      cwd: repos[0],
+    });
+    await exec("git", ["worktree", "add", "-b", "pod/b1", worktrees[4]!], {
+      cwd: repos[1],
+    });
+    const cli = join(originalCwd, "node_modules", ".bin", "tsx"),
+      admin = process.env.WORKPOD_TEST_POSTGRES_URL!;
+    const env = { ...process.env, WORKPOD_POSTGRES_ADMIN_URL: admin };
+    const configs = await Promise.all(
+      worktrees.map(async (root, index) => {
+        const file = join(root, "workpod.yml");
+        await writeFile(
+          file,
+          `version: 1\nproject: pod-${index}\nservices:\n  db:\n    provider: postgres\n    strategy: template\n    template_db: workpod_template\n    env_var: DATABASE_URL\n  api:\n    provider: process\n    command: node -e "if(!process.env.DATABASE_URL)process.exit(2);console.log('pod-${index} database-ready '+process.env.DATABASE_URL);const s=require('net').createServer();s.listen(Number(process.env.WORKPOD_PORT_HTTP),'127.0.0.1');setInterval(()=>{},1000)"\n    depends_on: [db]\n    env: { DATABASE_URL: placeholder }\n    secret_env: [DATABASE_URL]\n    ports: { http: { range: [48000, 48200] } }\n    healthcheck: { type: port, port: http, interval_ms: 50, timeout_ms: 5000 }\n`,
+        );
+        await trustConfig(file, await readFile(file, "utf8"));
+        return file;
+      }),
+    );
+    const cliRun = (cwd: string, ...args: string[]) =>
+      exec(cli, [join(originalCwd, "src", "cli.ts"), ...args], {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: 60000,
+      });
+    const started = await Promise.all(
+      configs.map((file, index) =>
+        cliRun(worktrees[index]!, "up", file, "--json"),
+      ),
+    );
+    const responses = started.map((x) => JSON.parse(x.stdout));
+    const pods = responses.map((x) => x.pod);
+    let postgresNames: { databases: string[]; roles: string[] } = {
+      databases: [],
+      roles: [],
+    };
+    assert.equal(new Set(pods.map((p) => p.id)).size, 5);
+    assert.ok(pods.every((p) => p.state === "healthy"));
+    const db = await openState();
+    try {
+      const leases = db
+        .prepare("SELECT port,pod_id FROM port_leases")
+        .all() as Array<{ port: number; pod_id: string }>;
+      const resources = db
+        .prepare(
+          "SELECT metadata_json FROM pod_resources WHERE kind='postgres'",
+        )
+        .all() as Array<{ metadata_json: string }>;
+      assert.equal(leases.length, 5);
+      assert.equal(new Set(leases.map((x) => x.port)).size, 5);
+      assert.equal(resources.length, 5);
+      postgresNames = {
+        databases: resources.map(
+          (x) => (JSON.parse(x.metadata_json) as { database: string }).database,
+        ),
+        roles: resources.map(
+          (x) => (JSON.parse(x.metadata_json) as { role: string }).role,
+        ),
+      };
+      assert.equal(
+        new Set(
+          resources.map(
+            (x) =>
+              (JSON.parse(x.metadata_json) as { database: string }).database,
+          ),
+        ).size,
+        5,
+      );
+      for (const response of responses) {
+        const service = response.services[0] as { log: string };
+        let contents = "";
+        for (let i = 0; i < 30 && !contents.includes("database-ready"); i++) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          try {
+            contents = await readFile(service.log, "utf8");
+          } catch {
+            /* wait for the supervisor to create the log */
+          }
+        }
+        assert.match(contents, /database-ready/);
+        assert.match(contents, /\[REDACTED\]/);
+        assert.doesNotMatch(contents, /postgres:\/\//);
+      }
+      assert.equal(
+        new Set(
+          resources.map(
+            (x) => (JSON.parse(x.metadata_json) as { role: string }).role,
+          ),
+        ).size,
+        5,
+      );
+    } finally {
+      db.close();
+    }
+    await Promise.all(
+      configs.map((file, index) =>
+        cliRun(worktrees[index]!, "down", file, "--json"),
+      ),
+    );
+    await Promise.all(
+      configs.map((file, index) =>
+        cliRun(worktrees[index]!, "up", file, "--json"),
+      ),
+    );
+    await Promise.all(
+      configs.map((file, index) =>
+        cliRun(worktrees[index]!, "destroy", file, "--yes", "--json"),
+      ),
+    );
+    const pg = new URL(admin);
+    const sqlList = (values: string[]) =>
+      values.map((value) => `'${value.replaceAll("'", "''")}'`).join(",");
+    const leftovers = await exec(
+      "psql",
+      [
+        "-X",
+        "-w",
+        "-A",
+        "-t",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        pg.hostname,
+        "-p",
+        pg.port || "5432",
+        "-U",
+        decodeURIComponent(pg.username),
+        "-d",
+        "postgres",
+        "-c",
+        `SELECT count(*) FROM pg_database WHERE datname IN (${sqlList(postgresNames.databases)}) UNION ALL SELECT count(*) FROM pg_roles WHERE rolname IN (${sqlList(postgresNames.roles)})`,
+      ],
+      {
+        env: {
+          ...process.env,
+          PGPASSWORD: decodeURIComponent(pg.password),
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.deepEqual(
+      leftovers.stdout.trim().split("\n"),
+      ["0", "0"],
+      "destroy must remove the owned databases and roles",
+    );
+    const final = await openState();
+    try {
+      assert.equal(
+        (final.prepare("SELECT count(*) AS n FROM pods").get() as { n: number })
+          .n,
+        0,
+      );
+      assert.equal(
+        (
+          final.prepare("SELECT count(*) AS n FROM port_leases").get() as {
+            n: number;
+          }
+        ).n,
+        0,
+      );
+    } finally {
+      final.close();
+    }
+  },
+);
