@@ -13,6 +13,7 @@ import { redactText } from "./security/redact.js";
 import { getOrCreatePod, openState, listPods } from "./state/database.js";
 import { runDoctor } from "./doctor.js";
 import { redactEnvironment } from "./security/redact.js";
+import { down, logs, up } from "./lifecycle/runtime.js";
 
 const program = new Command();
 program
@@ -262,6 +263,49 @@ program
       );
     } finally {
       db.close();
+    }
+  });
+
+program
+  .command("up [path]")
+  .description("Inicia os serviços do worktree após validar trust")
+  .option("--json")
+  .action(async (path = CONFIG_FILENAME, { json }: { json?: boolean }) => {
+    try {
+      const result = await up(path);
+      output(
+        json
+          ? result
+          : `Pod ${result.pod.id}: ${result.pod.state}\n${result.services.map((service) => `${service.name} pid=${service.pid} logs=${service.log}`).join("\n")}`,
+        Boolean(json),
+      );
+    } catch (error) {
+      fail(error);
+    }
+  });
+program
+  .command("down [path]")
+  .description("Encerra processos pertencentes ao pod atual")
+  .option("--json")
+  .action(async (path = CONFIG_FILENAME, { json }: { json?: boolean }) => {
+    try {
+      const pod = await down(path);
+      output(json ? pod : `Pod ${pod.id}: ${pod.state}`, Boolean(json));
+    } catch (error) {
+      fail(error);
+    }
+  });
+program
+  .command("logs [path]")
+  .description("Exibe logs locais dos serviços")
+  .option("-n, --lines <count>", "Número de linhas", "100")
+  .action(async (path = CONFIG_FILENAME, { lines }: { lines: string }) => {
+    try {
+      process.stdout.write(
+        `${await logs(path, Math.max(1, Number(lines) || 100))}\n`,
+      );
+    } catch (error) {
+      fail(error);
     }
   });
 
