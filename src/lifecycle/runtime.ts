@@ -10,6 +10,7 @@ import { loadConfig } from "../config/load.js";
 import type { WorkpodConfig } from "../config/schema.js";
 import { detectWorktree } from "../git/worktree.js";
 import { isTrusted } from "../security/trust.js";
+import { redactValues } from "../security/redact.js";
 import { allocatePort } from "./ports.js";
 import { provisionPostgres } from "./postgres.js";
 import { removePostgres } from "./postgres.js";
@@ -84,10 +85,15 @@ async function podFor(configPath: string): Promise<{
   return { db, pod, config: loaded.config, raw: loaded.raw };
 }
 
-async function appendRotated(path: string, chunk: Buffer): Promise<void> {
+async function appendRotated(
+  path: string,
+  chunk: Buffer,
+  secrets: string[] = [],
+): Promise<void> {
+  const safeChunk = Buffer.from(redactValues(chunk.toString("utf8"), secrets));
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   try {
-    if ((await stat(path)).size + chunk.length > 1_048_576) {
+    if ((await stat(path)).size + safeChunk.length > 1_048_576) {
       const old = await readFile(path);
       const handle = await open(path, "w", 0o600);
       await handle.write(old.subarray(Math.max(0, old.length - 524288)));
@@ -97,7 +103,7 @@ async function appendRotated(path: string, chunk: Buffer): Promise<void> {
     /* first write */
   }
   const handle = await open(path, "a", 0o600);
-  await handle.write(chunk);
+  await handle.write(safeChunk);
   await handle.close();
 }
 
@@ -236,7 +242,7 @@ export async function up(
           portName,
           spec.port ? [spec.port, spec.port] : spec.range!,
         );
-      const env = {
+      const env: NodeJS.ProcessEnv = {
         ...process.env,
         ...service.env,
         ...generatedEnv,
@@ -248,6 +254,9 @@ export async function up(
           ]),
         ),
       };
+      const secretValues = service.secret_env
+        .map((key) => env[key])
+        .filter((value): value is string => typeof value === "string");
       const log = join(
           dirname(resolve(configPath)),
           ".workpod",
@@ -273,11 +282,11 @@ export async function up(
       children.set(`${pod.id}:${name}`, child);
       child.stdout?.on(
         "data",
-        (chunk: Buffer) => void appendRotated(log, chunk),
+        (chunk: Buffer) => void appendRotated(log, chunk, secretValues),
       );
       child.stderr?.on(
         "data",
-        (chunk: Buffer) => void appendRotated(log, chunk),
+        (chunk: Buffer) => void appendRotated(log, chunk, secretValues),
       );
       const run = {
         name,

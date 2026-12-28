@@ -14,6 +14,15 @@ export function redactText(input: string): string {
     );
 }
 
+export function redactValues(input: string, values: string[]): string {
+  return values
+    .filter((value) => value.length > 0)
+    .reduce(
+      (text, value) => text.split(value).join("[REDACTED]"),
+      redactText(input),
+    );
+}
+
 export function redactEnvironment(
   env: Record<string, string | undefined>,
   explicitSecrets: string[] = [],
