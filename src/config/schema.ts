@@ -57,6 +57,7 @@ const postgresServiceSchema = z
     provider: z.literal("postgres"),
     strategy: z.literal("template"),
     template_db: z.string().min(1),
+    depends_on: z.array(z.string().min(1)).default([]),
     env_var: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/),
     admin_url_env: z
       .string()
@@ -90,8 +91,8 @@ export const workpodConfigSchema = z
   .strict()
   .superRefine((config, ctx) => {
     for (const [serviceName, service] of Object.entries(config.services)) {
-      if (service.provider !== "process") continue;
-      for (const dependency of service.depends_on) {
+      const dependencies = service.depends_on;
+      for (const dependency of dependencies) {
         if (!(dependency in config.services)) {
           ctx.addIssue({
             code: "custom",
@@ -100,6 +101,7 @@ export const workpodConfigSchema = z
           });
         }
       }
+      if (service.provider !== "process") continue;
       for (const secretName of service.secret_env) {
         if (!(secretName in service.env)) {
           ctx.addIssue({

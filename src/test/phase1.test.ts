@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   mkdtemp,
   mkdir,
+  readFile,
   realpath,
   rm,
   writeFile,
@@ -18,6 +19,7 @@ import { runDoctor } from "../doctor.js";
 import { redactEnvironment, redactText } from "../security/redact.js";
 import { isTrusted, revokeTrust, trustConfig } from "../security/trust.js";
 import { getOrCreatePod, openState, transitionPod } from "../state/database.js";
+import { up, down, logs } from "../lifecycle/runtime.js";
 
 const exec = promisify(execFile);
 const validConfig = `version: 1\nproject: sample\nservices:\n  api:\n    provider: process\n    command: npm run dev\n    cwd: .\n    env:\n      APP_MODE: dev\n    secret_env: []\n`;
@@ -197,4 +199,55 @@ test("invalid trust JSON fails closed instead of resetting silently", async (t) 
     isTrusted("/repo/workpod.yml", "raw"),
     /Arquivo de trust inválido/,
   );
+});
+
+test("lifecycle up waits for TCP health, captures logs and down stops the owned process", async (t) => {
+  const dir = await tempDir(t);
+  const repo = join(dir, "repo");
+  await mkdir(repo);
+  await exec("git", ["init", repo]);
+  await exec(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "init",
+    ],
+    { cwd: repo },
+  );
+  const originalCwd = process.cwd();
+  process.chdir(repo);
+  const previousState = process.env.XDG_STATE_HOME,
+    previousConfig = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_STATE_HOME = join(dir, "state");
+  process.env.XDG_CONFIG_HOME = join(dir, "config");
+  t.after(() => {
+    process.chdir(originalCwd);
+    if (previousState === undefined) delete process.env.XDG_STATE_HOME;
+    else process.env.XDG_STATE_HOME = previousState;
+    if (previousConfig === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = previousConfig;
+  });
+  const configPath = join(repo, "workpod.yml");
+  await writeFile(
+    configPath,
+    `version: 1\nproject: test\nservices:\n  web:\n    provider: process\n    command: node -e "const s=require('net').createServer();s.listen(Number(process.env.WORKPOD_PORT_HTTP),'127.0.0.1',()=>console.log('ready-marker'));setInterval(()=>{},1000)"\n    ports:\n      http: { range: [43000, 43100] }\n    healthcheck: { type: port, port: http, interval_ms: 50, timeout_ms: 3000 }\n`,
+  );
+  await trustConfig(configPath, await readFile(configPath, "utf8"));
+  const started = await up(configPath);
+  assert.equal(started.pod.state, "healthy");
+  assert.equal(started.services.length, 1);
+  let output = "";
+  for (let i = 0; i < 30 && !output.includes("ready-marker"); i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    output = await logs(configPath);
+  }
+  assert.match(output, /ready-marker/);
+  const stopped = await down(configPath);
+  assert.equal(stopped.state, "stopped");
 });

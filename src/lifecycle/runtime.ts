@@ -9,6 +9,7 @@ import type { WorkpodConfig } from "../config/schema.js";
 import { detectWorktree } from "../git/worktree.js";
 import { isTrusted } from "../security/trust.js";
 import { allocatePort } from "./ports.js";
+import { provisionPostgres } from "./postgres.js";
 import {
   getOrCreatePod,
   openState,
@@ -36,8 +37,7 @@ function topo(config: WorkpodConfig): string[] {
     if (done.has(name)) return;
     visiting.add(name);
     const service = config.services[name]!;
-    if (service.provider === "process")
-      for (const dependency of service.depends_on) visit(dependency);
+    for (const dependency of service.depends_on) visit(dependency);
     visiting.delete(name);
     done.add(name);
     result.push(name);
@@ -128,6 +128,7 @@ export async function up(
     );
   }
   const runs: ServiceRun[] = [];
+  const generatedEnv: Record<string, string> = {};
   try {
     if (pod.state === "healthy") return { pod, services: [] };
     if (
@@ -141,10 +142,49 @@ export async function up(
     const order = topo(config);
     for (const name of order) {
       const service = config.services[name]!;
-      if (service.provider === "postgres")
-        throw new Error(
-          `Provider postgres ainda não consegue ser provisionado nesta instalação (serviço ${name}).`,
+      if (service.provider === "postgres") {
+        const adminUrl = process.env[service.admin_url_env];
+        if (!adminUrl)
+          throw new Error(
+            `Variável ${service.admin_url_env} não definida para provider postgres (${name}).`,
+          );
+        const stateDirectory = process.env.XDG_STATE_HOME
+          ? join(process.env.XDG_STATE_HOME, "workpod")
+          : join(process.env.HOME ?? ".", ".local", "state", "workpod");
+        const identity = await provisionPostgres({
+          podId: pod.id,
+          project: config.project,
+          service: name,
+          template: service.template_db,
+          adminUrl,
+          stateDirectory,
+        });
+        generatedEnv[service.env_var] = identity.url;
+        db.prepare(
+          "INSERT OR REPLACE INTO pod_services(pod_id,name,state,detail,updated_at) VALUES(?,?,?,?,?)",
+        ).run(
+          pod.id,
+          name,
+          "healthy",
+          `database=${identity.database}`,
+          new Date().toISOString(),
         );
+        db.prepare(
+          "INSERT OR REPLACE INTO pod_resources(pod_id,kind,resource_key,owner_token,metadata_json,created_at) VALUES(?,?,?,?,?,?)",
+        ).run(
+          pod.id,
+          "postgres",
+          name,
+          randomUUID(),
+          JSON.stringify({
+            database: identity.database,
+            role: identity.role,
+            credentialPath: `${stateDirectory}/postgres-${pod.id}-${name}.json`,
+          }),
+          new Date().toISOString(),
+        );
+        continue;
+      }
       const cwd = resolve(dirname(resolve(configPath)), service.cwd ?? ".");
       const allocated: Record<string, number> = {};
       for (const [portName, spec] of Object.entries(
@@ -162,6 +202,7 @@ export async function up(
       const env = {
         ...process.env,
         ...service.env,
+        ...generatedEnv,
         WORKPOD_POD_ID: pod.id,
         ...Object.fromEntries(
           Object.entries(allocated).map(([key, value]) => [
